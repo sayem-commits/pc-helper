@@ -3,17 +3,9 @@ name: Build PC INFO
 on:
   workflow_dispatch:
 
-  push:
-    branches:
-      - main
-      - master
-
 permissions:
   contents: read
-
-concurrency:
-  group: pc-info-${{ github.ref }}
-  cancel-in-progress: true
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,112 +16,260 @@ jobs:
   build:
     name: Build Windows EXE
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      # ----------------------------------------
+      # STEP 1 - DOWNLOAD SOURCE CODE
+      # ----------------------------------------
 
-      - name: Check Project Structure
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      # ----------------------------------------
+      # STEP 2 - VERIFY PROJECT FILES
+      # ----------------------------------------
+
+      - name: Verify Project Files
         shell: pwsh
         run: |
-          Write-Host "Checking project files..."
+          Write-Host "================================"
+          Write-Host "PC INFO - Project Verification"
+          Write-Host "================================"
 
-          $files = @(
+          $requiredFiles = @(
             "Cargo.toml",
             "src/main.rs",
             "src/monitor.rs",
-            "src/theme.rs",
-            "src/widgets.rs"
+            "src/widgets.rs",
+            "src/theme.rs"
           )
 
-          $missing = $false
+          $missingFiles = @()
 
-          foreach ($file in $files) {
+          foreach ($file in $requiredFiles) {
             if (Test-Path $file) {
-              Write-Host "FOUND: $file" -ForegroundColor Green
+              Write-Host "[OK] $file" -ForegroundColor Green
             } else {
-              Write-Host "::error::Missing file: $file"
-              $missing = $true
+              Write-Host "[MISSING] $file" -ForegroundColor Red
+              $missingFiles += $file
             }
           }
 
-          if ($missing) {
-            Write-Host "Project files are missing."
+          if ($missingFiles.Count -gt 0) {
+            foreach ($file in $missingFiles) {
+              Write-Host "::error::Missing required file: $file"
+            }
+
             exit 1
           }
 
-          Write-Host "All required files found."
+          Write-Host "All project files are available."
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          targets: x86_64-pc-windows-msvc
+      # ----------------------------------------
+      # STEP 3 - INSTALL RUST
+      # ----------------------------------------
 
-      - name: Rust Version
+      - name: Install Stable Rust
         shell: pwsh
         run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+
+      # ----------------------------------------
+      # STEP 4 - CHECK RUST VERSION
+      # ----------------------------------------
+
+      - name: Check Rust Environment
+        shell: pwsh
+        run: |
+          Write-Host "Rust Compiler:"
           rustc --version
+
+          Write-Host "Cargo:"
           cargo --version
+
+          Write-Host "Rust Environment:"
           rustup show
 
+      # ----------------------------------------
+      # STEP 5 - CACHE DEPENDENCIES
+      # ----------------------------------------
+
       - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ runner.os }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
+          restore-keys: |
+            rust-${{ runner.os }}-
 
-      - name: Download Dependencies
-        run: cargo fetch
+      # ----------------------------------------
+      # STEP 6 - DOWNLOAD DEPENDENCIES
+      # ----------------------------------------
 
-      - name: Check Rust Compilation
+      - name: Download Rust Dependencies
         shell: pwsh
         run: |
-          cargo check --release --message-format=short 2>&1 |
+          cargo fetch
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Dependency download failed"
+            exit 1
+          }
+
+      # ----------------------------------------
+      # STEP 7 - CHECK SOURCE CODE
+      # ----------------------------------------
+
+      - name: Check Rust Source Code
+        shell: pwsh
+        run: |
+          Write-Host "Checking Rust source code..."
+
+          cargo check --release 2>&1 |
             Tee-Object -FilePath compiler-errors.txt
 
           if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Rust compilation check failed"
             exit 1
           }
 
-      - name: Build Windows Application
+          Write-Host "Source code check passed."
+
+      # ----------------------------------------
+      # STEP 8 - BUILD WINDOWS APPLICATION
+      # ----------------------------------------
+
+      - name: Build PC INFO Release
         shell: pwsh
         run: |
+          Write-Host "================================"
+          Write-Host "Building PC INFO"
+          Write-Host "================================"
+
           cargo build --release 2>&1 |
             Tee-Object -FilePath build-log.txt
 
           if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Application build failed"
             exit 1
           }
 
-      - name: Prepare EXE
+          Write-Host "Build completed successfully."
+
+      # ----------------------------------------
+      # STEP 9 - PREPARE EXECUTABLE
+      # ----------------------------------------
+
+      - name: Prepare PC INFO EXE
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist
+          New-Item `
+            -ItemType Directory `
+            -Force `
+            -Path "dist"
 
-          if (Test-Path "target/release/pc-info.exe") {
-            Copy-Item `
-              "target/release/pc-info.exe" `
-              "dist/PC-INFO.exe"
+          $exe = "target/release/pc-info.exe"
 
-            Write-Host "EXE created successfully!"
-          } else {
-            Write-Host "::error::Executable not found"
+          if (!(Test-Path $exe)) {
+            Write-Host "::error::PC INFO executable not found"
             exit 1
           }
 
-      - name: Upload PC INFO EXE
-        uses: actions/upload-artifact@v4
+          Copy-Item `
+            $exe `
+            "dist/PC-INFO.exe" `
+            -Force
+
+          $size = (Get-Item "dist/PC-INFO.exe").Length
+
+          $sizeMB = [math]::Round($size / 1MB, 2)
+
+          Write-Host "Executable created successfully."
+          Write-Host "Application: PC-INFO.exe"
+          Write-Host "Size: $sizeMB MB"
+
+      # ----------------------------------------
+      # STEP 10 - GENERATE CHECKSUM
+      # ----------------------------------------
+
+      - name: Generate SHA256 Checksum
+        shell: pwsh
+        run: |
+          $hash = Get-FileHash `
+            "dist/PC-INFO.exe" `
+            -Algorithm SHA256
+
+          "$($hash.Hash)  PC-INFO.exe" |
+            Out-File `
+              "dist/SHA256.txt" `
+              -Encoding utf8
+
+          Write-Host "SHA256 checksum generated."
+
+      # ----------------------------------------
+      # STEP 11 - UPLOAD APPLICATION
+      # ----------------------------------------
+
+      - name: Upload PC INFO Application
+        uses: actions/upload-artifact@v6
         with:
-          name: PC-INFO-Windows
-          path: dist/PC-INFO.exe
+          name: PC-INFO-Windows-x64
+          path: |
+            dist/PC-INFO.exe
+            dist/SHA256.txt
           if-no-files-found: error
+          compression-level: 9
           retention-days: 30
+
+      # ----------------------------------------
+      # STEP 12 - UPLOAD COMPILATION ERRORS
+      # ----------------------------------------
 
       - name: Upload Error Logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          name: Compilation-Error-Logs
+          name: PC-INFO-Error-Logs
           path: |
             compiler-errors.txt
             build-log.txt
           if-no-files-found: ignore
+          retention-days: 7
+
+      # ----------------------------------------
+      # STEP 13 - BUILD SUMMARY
+      # ----------------------------------------
+
+      - name: Build Success Summary
+        if: success()
+        shell: pwsh
+        run: |
+          $size = (Get-Item "dist/PC-INFO.exe").Length
+
+          $sizeMB = [math]::Round($size / 1MB, 2)
+
+          @"
+          # PC INFO - Build Successful
+
+          | Property | Details |
+          |----------|---------|
+          | Application | PC INFO |
+          | Platform | Windows |
+          | Architecture | x64 |
+          | Language | Rust |
+          | Build Type | Release |
+          | File | PC-INFO.exe |
+          | Size | $sizeMB MB |
+          | Status | Successful |
+
+          Download the application from the Artifacts section.
+          "@ | Out-File `
+            -FilePath $env:GITHUB_STEP_SUMMARY `
+            -Encoding utf8 `
+            -Append

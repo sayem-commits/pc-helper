@@ -2,22 +2,29 @@
 name = "pc-info"
 version = "1.0.0"
 edition = "2021"
-description = "A modern macOS-inspired real-time PC information and monitoring application"
+description = "Real-time PC system information and monitoring application"
 license = "MIT"
 
+[[bin]]
+name = "pc-info"
+path = "src/main.rs"
+
 [dependencies]
-eframe = "0.29.1"
-sysinfo = "0.30.13"
-chrono = "0.4.38"
+eframe = "=0.29.1"
+sysinfo = "=0.30.13"
+chrono = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.52.0"
-wmi = "0.13.3"
+winreg = "=0.52.0"
+wmi = "=0.13.3"
 serde = { version = "1", features = ["derive"] }
 
 [profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
+opt-level = 2
+lto = false
+codegen-units = 16
 strip = true
-panic = "abort"
+
+[profile.dev]
+opt-level = 0
+debug = true

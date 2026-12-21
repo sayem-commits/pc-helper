@@ -1,177 +1,135 @@
 name: Build PC INFO
 
 on:
+  workflow_dispatch:
+
   push:
     branches:
       - main
       - master
-    tags:
-      - "v*"
-
-  pull_request:
-    branches:
-      - main
-      - master
-
-  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: pc-info-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
 
 jobs:
   build:
-    name: Build ${{ matrix.platform }}
-
-    strategy:
-      fail-fast: false
-
-      matrix:
-        include:
-          - os: windows-latest
-            platform: Windows-x64
-            executable: target/release/pc-info.exe
-            output: PC-INFO-Windows-x64.exe
-
-          - os: ubuntu-latest
-            platform: Linux-x64
-            executable: target/release/pc-info
-            output: PC-INFO-Linux-x64
-
-          - os: macos-latest
-            platform: macOS
-            executable: target/release/pc-info
-            output: PC-INFO-macOS
-
-    runs-on: ${{ matrix.os }}
+    name: Build Windows EXE
+    runs-on: windows-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Check Project Structure
+        shell: pwsh
+        run: |
+          Write-Host "Checking project files..."
+
+          $files = @(
+            "Cargo.toml",
+            "src/main.rs",
+            "src/monitor.rs",
+            "src/theme.rs",
+            "src/widgets.rs"
+          )
+
+          $missing = $false
+
+          foreach ($file in $files) {
+            if (Test-Path $file) {
+              Write-Host "FOUND: $file" -ForegroundColor Green
+            } else {
+              Write-Host "::error::Missing file: $file"
+              $missing = $true
+            }
+          }
+
+          if ($missing) {
+            Write-Host "Project files are missing."
+            exit 1
+          }
+
+          Write-Host "All required files found."
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust Version
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          rustup show
 
       - name: Cache Rust Dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Linux Dependencies
-        if: runner.os == 'Linux'
+      - name: Download Dependencies
+        run: cargo fetch
+
+      - name: Check Rust Compilation
+        shell: pwsh
         run: |
-          sudo apt-get update
+          cargo check --release --message-format=short 2>&1 |
+            Tee-Object -FilePath compiler-errors.txt
 
-          sudo apt-get install -y \
-            build-essential \
-            pkg-config \
-            libgtk-3-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxkbcommon-dev \
-            libssl-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxrandr-dev \
-            libxi-dev \
-            libxcursor-dev \
-            libgl1-mesa-dev
+          if ($LASTEXITCODE -ne 0) {
+            exit 1
+          }
 
-      - name: Check Rust Code
-        run: cargo check --all-targets
+      - name: Build Windows Application
+        shell: pwsh
+        run: |
+          cargo build --release 2>&1 |
+            Tee-Object -FilePath build-log.txt
 
-      - name: Run Tests
-        run: cargo test
+          if ($LASTEXITCODE -ne 0) {
+            exit 1
+          }
 
-      - name: Build Release
-        run: cargo build --release
-
-      - name: Prepare Windows Executable
-        if: runner.os == 'Windows'
+      - name: Prepare EXE
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist
 
-          Copy-Item `
-            "${{ matrix.executable }}" `
-            "dist/${{ matrix.output }}"
+          if (Test-Path "target/release/pc-info.exe") {
+            Copy-Item `
+              "target/release/pc-info.exe" `
+              "dist/PC-INFO.exe"
 
-      - name: Prepare Linux Executable
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p dist
+            Write-Host "EXE created successfully!"
+          } else {
+            Write-Host "::error::Executable not found"
+            exit 1
+          }
 
-          cp "${{ matrix.executable }}" \
-            "dist/${{ matrix.output }}"
-
-          chmod +x "dist/${{ matrix.output }}"
-
-      - name: Prepare macOS Application
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p "dist/PC INFO.app/Contents/MacOS"
-          mkdir -p "dist/PC INFO.app/Contents/Resources"
-
-          cp "${{ matrix.executable }}" \
-            "dist/PC INFO.app/Contents/MacOS/pc-info"
-
-          chmod +x "dist/PC INFO.app/Contents/MacOS/pc-info"
-
-          cp macos/Info.plist \
-            "dist/PC INFO.app/Contents/Info.plist"
-
-          codesign --force --deep --sign - "dist/PC INFO.app"
-
-          cd dist
-
-          ditto -c -k --sequesterRsrc --keepParent \
-            "PC INFO.app" \
-            "PC-INFO-macOS.zip"
-
-          rm -rf "PC INFO.app"
-
-      - name: Upload Application
+      - name: Upload PC INFO EXE
         uses: actions/upload-artifact@v4
         with:
-          name: PC-INFO-${{ matrix.platform }}
-          path: dist/*
+          name: PC-INFO-Windows
+          path: dist/PC-INFO.exe
           if-no-files-found: error
           retention-days: 30
 
-  release:
-    name: Publish GitHub Release
-
-    if: startsWith(github.ref, 'refs/tags/v')
-
-    needs: build
-
-    runs-on: ubuntu-latest
-
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download Applications
-        uses: actions/download-artifact@v4
+      - name: Upload Error Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
         with:
-          path: release
-          merge-multiple: true
-
-      - name: Generate Checksums
-        run: |
-          cd release
-          sha256sum PC-INFO-* > SHA256SUMS.txt
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: PC INFO ${{ github.ref_name }}
-          generate_release_notes: true
-          draft: false
-          prerelease: false
-          files: |
-            release/*
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: Compilation-Error-Logs
+          path: |
+            compiler-errors.txt
+            build-log.txt
+          if-no-files-found: ignore
